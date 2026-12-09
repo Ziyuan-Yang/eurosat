@@ -1,0 +1,29 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.ipynb_checkpoints/
+
+# Local datasets and large generated artifacts
+data/
+artifacts/*
+!artifacts/data/
+artifacts/data/*
+!artifacts/data/split_indices.npz
+!artifacts/data/normalization.json
+outputs/
+tmp/
+
+# Keep generated reports in Git, but never commit model binaries by accident
+*.pt
+*.pth
+*.ckpt
+*.joblib
+
+# Editor / OS files
+.DS_Store
+.idea/
+.vscode/
