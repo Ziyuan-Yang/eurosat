@@ -1,7 +1,12 @@
-"""Small CNN and the three ResNet-50 initialization settings."""
+"""Small CNN and the ResNet-50 setups A, B, B2 and C."""
 
 import torch
 from torch import nn
+
+# Positions of Sentinel-2 B04 (red), B03 (green), B02 (blue) in the 13-band order
+# B01, B02, B03, B04, B05, B06, B07, B08, B8A, B09, B10, B11, B12.
+# timm's ImageNet conv1 takes channels in R, G, B order.
+RGB_IN_13 = (3, 2, 1)
 
 
 class SmallCNN(nn.Module):
@@ -25,28 +30,63 @@ class SmallCNN(nn.Module):
         return self.head(self.features(image))
 
 
-def expand_first_conv(model, channels=13):
+def expand_first_conv(model, channels=13, rgb_positions=RGB_IN_13):
+    """Setup B: widen ImageNet conv1 from 3 to `channels` input bands.
+
+    1. Copy the pretrained R, G, B slices to B04, B03, B02.
+    2. Fill every other band with the mean of the three RGB slices.
+    3. Scale all slices by 3 / channels to keep the output scale.
+    """
     old = model.conv1
     new = nn.Conv2d(
         channels, old.out_channels, old.kernel_size, old.stride,
         old.padding, bias=False,
     )
     with torch.no_grad():
-        mean_filter = old.weight.mean(1, keepdim=True)
-        new.weight.copy_(mean_filter.repeat(1, channels, 1, 1) * (3 / channels))
+        weight = old.weight.mean(1, keepdim=True).repeat(1, channels, 1, 1)
+        for rgb_index, band_index in enumerate(rgb_positions):
+            weight[:, band_index] = old.weight[:, rgb_index]
+        new.weight.copy_(weight * (3 / channels))
     model.conv1 = new
 
 
-def build_model(name, num_classes=10):
+class ProjectedResNet(nn.Module):
+    """Setup B2: learnable 1x1 conv (13 -> 3) in front of an unchanged ResNet.
+
+    Initialized to pass B04, B03, B02 straight through as R, G, B and ignore
+    the other bands, so at step 0 it computes exactly what setup A computes.
+    """
+
+    def __init__(self, backbone, channels=13, rgb_positions=RGB_IN_13):
+        super().__init__()
+        self.project = nn.Conv2d(channels, 3, 1, bias=False)
+        with torch.no_grad():
+            self.project.weight.zero_()
+            for rgb_index, band_index in enumerate(rgb_positions):
+                self.project.weight[rgb_index, band_index] = 1
+        self.backbone = backbone
+
+    def forward(self, image):
+        return self.backbone(self.project(image))
+
+
+def imagenet_resnet50(num_classes, pretrained=True):
+    import timm
+
+    return timm.create_model("resnet50", pretrained=pretrained, num_classes=num_classes)
+
+
+def build_model(name, num_classes=10, pretrained=True):
     if name == "small_cnn":
         return SmallCNN(num_classes)
-    if name in {"resnet50_imagenet_rgb", "resnet50_imagenet_13"}:
-        import timm
-
-        model = timm.create_model("resnet50", pretrained=True, num_classes=num_classes)
-        if name.endswith("_13"):
-            expand_first_conv(model)
+    if name == "resnet50_imagenet_rgb":
+        return imagenet_resnet50(num_classes, pretrained)
+    if name == "resnet50_imagenet_13":
+        model = imagenet_resnet50(num_classes, pretrained)
+        expand_first_conv(model)
         return model
+    if name == "resnet50_imagenet_proj13":
+        return ProjectedResNet(imagenet_resnet50(num_classes, pretrained))
     if name == "resnet50_satellite_13":
         from torchgeo.models import ResNet50_Weights, resnet50
 
@@ -57,5 +97,7 @@ def build_model(name, num_classes=10):
         ]
         if list(weights.meta["bands"]) != expected:
             raise RuntimeError(f"Unexpected pretrained band order: {weights.meta['bands']}")
+        if not pretrained:  # offline tests only: same architecture, random weights
+            return resnet50(weights=None, num_classes=num_classes, in_chans=13)
         return resnet50(weights=weights, num_classes=num_classes)
     raise ValueError(f"Unknown model: {name}")

@@ -21,6 +21,12 @@ BAND_GROUPS = {
     "nir": ("B08",),
     "swir": ("B11", "B12"),
 }
+RGB_MODELS = {"small_cnn", "resnet50_imagenet_rgb"}
+# Setup C's weights (torchgeo ResNet50_Weights.SENTINEL2_ALL_MOCO) ship with
+# Normalize(mean=0, std=10000): raw Sentinel-2 values divided by 10,000.
+# Every other neural model uses the per-band train-split mean/std.
+TORCHGEO_SCALED_MODELS = {"resnet50_satellite_13"}
+TORCHGEO_S2_SCALE = 10_000.0
 SOURCE_SPLIT_SIZES = {"train": 16_200, "val": 5_400, "test": 5_400}
 PROJECT_SPLIT_SIZES = {"train": 21_600, "val": 2_700, "test": 2_700}
 
@@ -123,13 +129,20 @@ def prepare_data(
 
 
 class Transform:
-    def __init__(self, mean, std, bands, augment=False, ablation=None):
+    """Augment, normalize, and optionally replace a band group by its train mean.
+
+    `fill` holds, per band, the normalized value of that band's train-split
+    mean, so an ablated band carries no information under any normalization.
+    """
+
+    def __init__(self, mean, std, bands, augment=False, ablation=None, fill=None):
         self.mean = torch.tensor(mean).view(-1, 1, 1)
         self.std = torch.tensor(std).clamp_min(1e-6).view(-1, 1, 1)
         self.bands = tuple(bands)
         self.augment = augment
         group = BAND_GROUPS.get(ablation, ())
         self.drop = [self.bands.index(band) for band in group if band in self.bands]
+        self.fill = torch.zeros(len(self.bands)) if fill is None else torch.tensor(fill)
 
     def __call__(self, sample):
         image = sample["image"].float()
@@ -141,7 +154,7 @@ class Transform:
             image = torch.rot90(image, int(torch.randint(0, 4, ())), (-2, -1))
         image = (image - self.mean) / self.std
         if self.drop:
-            image[self.drop] = 0
+            image[self.drop] = self.fill[self.drop].view(-1, 1, 1)
         return image, torch.as_tensor(sample["label"], dtype=torch.long)
 
 
@@ -156,6 +169,17 @@ class TransformedSubset(Dataset):
         return self.transform(self.dataset[int(self.indices[index])])
 
 
+def model_bands(model_name: str) -> tuple[str, ...]:
+    return RGB_BANDS if model_name in RGB_MODELS else ALL_BANDS
+
+
+def input_normalization(model_name, train_mean, train_std):
+    """Return the (mean, std) a model's inputs are normalized with."""
+    if model_name in TORCHGEO_SCALED_MODELS:
+        return [0.0] * len(train_mean), [TORCHGEO_S2_SCALE] * len(train_std)
+    return list(train_mean), list(train_std)
+
+
 def build_loaders(
     model_name: str,
     fraction: float,
@@ -167,18 +191,20 @@ def build_loaders(
     device: torch.device,
     ablation: str | None = None,
 ):
-    bands = RGB_BANDS if model_name in {"small_cnn", "resnet50_imagenet_rgb"} else ALL_BANDS
+    bands = model_bands(model_name)
     dataset = load_full_dataset(data_root, bands)
     with np.load(Path(artifacts_dir) / "split_indices.npz") as stored:
         split = {name: stored[name] for name in ("train", "val", "test")}
     stats = json.loads((Path(artifacts_dir) / "normalization.json").read_text())
     positions = [stats["bands"].index(band) for band in bands]
-    mean = [stats["mean"][i] for i in positions]
-    std = [stats["std"][i] for i in positions]
+    train_mean = [stats["mean"][i] for i in positions]
+    train_std = [stats["std"][i] for i in positions]
+    mean, std = input_normalization(model_name, train_mean, train_std)
+    fill = [(m - mu) / sd for m, mu, sd in zip(train_mean, mean, std, strict=True)]
     train_positions = low_label_indices(targets(dataset)[split["train"]], fraction, seed)
     train_indices = split["train"][train_positions]
-    train_transform = Transform(mean, std, bands, augment=True, ablation=ablation)
-    eval_transform = Transform(mean, std, bands, ablation=ablation)
+    train_transform = Transform(mean, std, bands, augment=True, ablation=ablation, fill=fill)
+    eval_transform = Transform(mean, std, bands, ablation=ablation, fill=fill)
     subsets = {
         "train": TransformedSubset(dataset, train_indices, train_transform),
         "val": TransformedSubset(dataset, split["val"], eval_transform),
