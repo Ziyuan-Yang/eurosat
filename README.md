@@ -1,97 +1,161 @@
 # Label-Efficient EuroSAT
 
-项目 A 的可复现实验代码：在固定 EuroSAT test set 上，比较低标签场景下的经典 baseline、从头训练 CNN、ImageNet transfer learning 与 Sentinel-2 domain-specific pretraining。
+Reproducible experiment code for Project A. On a fixed EuroSAT test set, we compare a classical baseline, a CNN trained from scratch, ImageNet transfer learning, and Sentinel-2 domain-specific pretraining when labeled data is scarce.
 
-## 实验定义
+## Setups (A / B / B2 / C in code comments and reports)
 
-- 数据：EuroSAT 27,000 张 64x64 Sentinel-2 图像。代码合并 TorchGeo 的三个互斥清单，再按固定 seed 生成 proposal 要求的 stratified 80/10/10 split（21,600 / 2,700 / 2,700）。
-- 标签预算：只对 train split 做 1%、5%、10%、100% 分层抽样；validation 和 test 始终固定。
-- 指标：accuracy、macro-F1；最佳 run 生成 confusion matrix。
-- Baselines：13-band mean/std + Random Forest；RGB Small CNN。
-- Main methods：RGB ImageNet ResNet-50、13-band ImageNet ResNet-50、13-band SSL4EO-S12 MoCo ResNet-50；三者统一使用 timm ResNet-50 实现。
-- Ablation：将 visible / red-edge / NIR / SWIR 组在标准化后置零，保持网络结构不变。
+All setups use the same ResNet-50 backbone and the same training recipe; each comparison changes one factor. The 1000-class ImageNet head is replaced by a new 10-class linear layer in every setup.
 
-这里刻意固定了三个容易造成“结果看似正常但比较无效”的细节：TorchGeo 原始清单实际是 60/20/20，不能直接当成 proposal 的 80/10/10；所有 low-label subset 只从重建后的 train split 抽取；13-band 输入严格使用卫星预训练权重的 band order `B01...B08,B8A,B09...B12`。
+| Setup | `--model` | Input | Starting weights | Compared with / isolates |
+|---|---|---|---|---|
+| A | `resnet50_imagenet_rgb` | RGB (B04, B03, B02), 3×64×64 | ImageNet (timm) | vs. B: effect of the 10 extra bands |
+| B | `resnet50_imagenet_13` | 13 bands, 13×64×64 | ImageNet, conv1 expanded to 13 channels | vs. A and C |
+| B2 | `resnet50_imagenet_proj13` | 13 bands, 13×64×64 | Learnable 1×1 conv (13→3) + unchanged ImageNet ResNet-50 | vs. B (ablation): does the way bands are added matter? |
+| C | `resnet50_satellite_13` | 13 bands, 13×64×64 | SSL4EO-S12 MoCo (torchgeo `ResNet50_Weights.SENTINEL2_ALL_MOCO`) | vs. B: effect of satellite pretraining |
+| Baseline | `random_forest` | Per-band mean + std of 13 bands (26 features) | — | Classical lower bound |
+| Baseline | `small_cnn` | RGB | Trained from scratch | CNN without pretraining |
 
-## Jupyter / 本地快速开始
+Initialization details (see `src/models.py`):
 
-建议 Python 3.10 或 3.11。数据约 2 GB，模型权重会另行下载。项目本身不需要安装；`requirements.txt` 只列出运行所需的第三方库。当前 Mac 已验证的组合是 Python 3.10、PyTorch 2.10、TorchGeo 0.6.2，并可使用 Apple MPS。
+- **B**: ImageNet conv1 weights have shape 64×3×7×7 and are widened to 64×13×7×7. (1) Copy the pretrained R, G, B slices to B04, B03, B02; (2) initialize the other 10 bands with the mean of the three RGB slices; (3) multiply all slices by 3/13 to keep the output scale (the same idea as timm's `adapt_input_conv`).
+- **B2**: the 1×1 conv is initialized to pass B04, B03, B02 straight through as R, G, B, with zero weight on the other bands, so it starts out identical to A and then learns how to use the extra bands.
+- **C**: the first layer natively takes 13 channels, so no adaptation is needed; the code checks that the weights' band order matches EuroSAT (`B1…B8, B8a, B9…B12`).
 
-如果想交互式执行，直接打开 [notebooks/eurosat_experiments.ipynb](notebooks/eurosat_experiments.ipynb)。Notebook 包含环境检查、数据准备、单次训练、可选 sweep 和结果可视化；默认不会直接启动完整 sweep，也不会安装项目或创建环境。
+## Experiment definition
+
+- Data: 27,000 EuroSAT 64×64 Sentinel-2 images. The code merges TorchGeo's three disjoint file lists, then builds the stratified 80/10/10 split required by the proposal with a fixed seed (21,600 / 2,700 / 2,700).
+- Label budget: stratified subsets are sampled from the train split only; validation and test are always fixed. Core fractions are 1%, 5%, 10%, 100%, plus 2%, 20%, 50% if time allows. For a given seed, every setup uses exactly the same subset.
+- Main result: test macro-F1 vs. number of labeled images (log x-axis), one line per setup; each point is the mean ± std over seeds.
+- Other metrics: accuracy; confusion matrix of the best setup at 1% and 100% (summed over seeds).
+- Baselines: 13-band mean/std + Random Forest; RGB Small CNN.
+- Fixed across runs: cross-entropy, AdamW, random flips + 90° rotations, checkpoint selected by validation macro-F1.
+- Optional ablation (not in the revised plan): replace the visible / red-edge / NIR / SWIR group with its training mean, keeping the network unchanged.
+
+Three details are pinned down on purpose, because getting them wrong produces results that look normal but make the comparison invalid: TorchGeo's original file lists are actually 60/20/20 and cannot be used as the proposal's 80/10/10; all low-label subsets are drawn only from the rebuilt train split; and 13-band input strictly follows the satellite weights' band order `B01...B08,B8A,B09...B12`.
+
+## Run matrix (`sweep`, 66 runs)
+
+| Runs | Count |
+|---|---|
+| A, B, C × 1%, 2%, 5%, 10%, 20% × 3 seeds | 45 |
+| A, B, C × 50% × 1 seed | 3 |
+| A, B, C, B2 × 100% × 1 seed | 4 |
+| B2 × 1%, 10% × 3 seeds | 6 |
+| Small CNN × core fractions × 1 seed | 4 |
+| Random Forest × core fractions × 1 seed (CPU) | 4 |
+
+`--core-only` runs only the core fractions (45 runs); the sweep always schedules the core fractions first.
+
+## Training length: minimum optimizer steps
+
+Small subsets have only a few batches per epoch (1% = 216 images ≈ 4 steps), so a fixed number of epochs would leave them badly undertrained. Each run therefore trains for `max(epochs × steps_per_epoch, --min-steps)` steps (defaults `--min-steps 1000`, `--epochs 30`; ResNets at 100% use 15 epochs), with the cosine learning-rate schedule set by the total number of steps. Validation runs about `--max-evals` times (default 30), at most once per epoch; `--patience` counts consecutive validations without improvement. The actual step counts are recorded in the `schedule` field of `metrics.json`.
+
+## Colab (full training)
+
+The full sweep needs a GPU and runs on a Colab T4; the Mac is only for dry runs and code checks.
 
 ```bash
-# 下载数据、校验 checksum，并只用 train split 计算 13-band mean/std。
+# 1. Get the code and dependencies
+git clone <REPO_URL> /content/eurosat && cd /content/eurosat
+git checkout revised-plan
+pip install -r requirements.txt
+
+# 2. Mount Google Drive (in the notebook: from google.colab import drive; drive.mount('/content/drive'))
+#    Data goes on Colab's local disk (fast reads); results and checkpoints go to Drive (survive disconnects).
+python src/train.py prepare --download --data-root /content/data
+
+# 3. Each person runs half; finished runs are skipped, so after a disconnect just rerun the same command.
+OUT=/content/drive/MyDrive/eurosat/outputs
+python src/train.py sweep --data-root /content/data --output-dir $OUT --shard 0/2   # person 1
+python src/train.py sweep --data-root /content/data --output-dir $OUT --shard 1/2   # person 2
+
+# 4. Merge both people's outputs into one folder, then summarize
+python src/train.py summarize --output-dir $OUT
+```
+
+The split and normalization regenerated by `prepare` are determined by a fixed seed and are identical to the `artifacts/data/` committed in the repo. If GPU quota is tight, add `--core-only` first.
+
+## Jupyter / local quick start
+
+Python 3.10 or 3.11 is recommended. The data is about 2 GB, and model weights are downloaded separately. The project itself does not need to be installed; `requirements.txt` only lists the third-party libraries needed to run it. The combination verified on the Mac is Python 3.10, PyTorch 2.10, TorchGeo 0.6.2, with Apple MPS support.
+
+To run interactively, open [notebooks/eurosat_experiments.ipynb](notebooks/eurosat_experiments.ipynb). The notebook covers environment checks, data preparation, a single training run, an optional sweep, and result visualization; by default it does not start the full sweep, install the project, or create an environment.
+
+```bash
+# Download data, verify checksums, and compute 13-band mean/std on the train split only.
 python src/train.py prepare --download
 
-# 最小 smoke run：约 216 个训练样本。
+# Minimal smoke run: about 216 training samples.
 python src/train.py train \
   --model small_cnn --fraction 0.01 --seed 0
 
-# 查看完整 proposal matrix，不启动训练。
+# Show the full run matrix without training.
 python src/train.py sweep --dry-run
 
-# 正式顺序执行；已经完成的 metrics.json 会自动跳过。
+# Run sequentially; runs with an existing metrics.json are skipped.
 python src/train.py sweep
 
-# 汇总 CSV、learning curve 和最佳 confusion matrix。
+# Write runs.csv / aggregate.csv, the macro-F1 learning curve, and the 1%/100% confusion matrices.
 python src/train.py summarize
 ```
 
-## 单次实验
+## Single runs
 
 ```bash
 python src/train.py train --model random_forest --fraction 0.01 --seed 0
 python src/train.py train --model small_cnn --fraction 0.05 --seed 1
 python src/train.py train --model resnet50_imagenet_rgb --fraction 0.01 --seed 0
 python src/train.py train --model resnet50_imagenet_13 --fraction 0.01 --seed 0
+python src/train.py train --model resnet50_imagenet_proj13 --fraction 0.01 --seed 0
 python src/train.py train --model resnet50_satellite_13 --fraction 0.01 --seed 0
 ```
 
-每个 run 写到 `outputs/<model>_f<fraction>_s<seed>/`：
+Each run writes to `outputs/<model>_f<fraction>_s<seed>/`:
 
-- `metrics.json`：运行配置、device、validation history、test accuracy / macro-F1 / confusion matrix
-- `best.pt`：按 validation macro-F1 选择的 neural checkpoint
-- `model.joblib`：Random Forest model
+- `metrics.json`: run configuration, device, training schedule, validation history, test accuracy / macro-F1 / confusion matrix
+- `best.pt`: neural checkpoint selected by validation macro-F1
+- `model.joblib`: Random Forest model
 
-数据与输出目录可通过命令行的 `--data-root`、`--artifacts-dir`、`--output-dir` 修改。重复 run 默认跳过；确认需要重跑时使用 `--force`。
+Data and output directories can be changed with `--data-root`, `--artifacts-dir`, and `--output-dir`. Existing runs are skipped by default; use `--force` to rerun.
 
 ## Band ablation
 
-先通过主实验确定更好的 13-band 初始化，再运行：
+Run this after the main experiments have shown which 13-band initialization works better:
 
 ```bash
 python src/train.py sweep --band-ablation
 ```
 
-注意这里测量的是“该组 band 在推理和重新训练时均不可用”的效果。置零发生在 train-set normalization 之后，因此零值等价于该 band 的训练均值。
+This measures the effect of a band group being unavailable both in training and at inference. Removed bands are replaced with that band's training mean (converted with each model's own normalization), so they carry no information.
 
-## 推荐执行顺序
+## Recommended order
 
-1. `prepare --download`：一次性准备数据和 normalization cache。
-2. 先跑 RF 和 1% Small CNN，确认数据链路。
-3. 跑三个 1% ResNet、seed 0，确认 GPU memory 与权重下载。
-4. 再运行 `python src/train.py sweep`；低标签 ResNet 使用 3 seeds / 30 epochs，full-label 使用 1 seed / 15 epochs 控制成本。
-5. 主结果稳定后再跑 band ablation，不要一开始扩大实验矩阵。
+1. `prepare --download`: prepare the data and normalization cache once.
+2. Run RF and the 1% Small CNN first to check the data pipeline.
+3. Run A, B, B2, C at 1%, seed 0, to check GPU memory and weight downloads, and confirm that C is clearly above chance at 1% (if not, normalization or band order is probably wrong).
+4. Time one 100% run to confirm the total is about 3–4 GPU-hours.
+5. Both people run the sweep with `--shard 0/2` and `--shard 1/2`; start with `--core-only`, then run the full matrix if time allows.
+6. Consider the band ablation only after the main results are stable; don't expand the experiment matrix early.
 
-## 设计边界
+## Design notes
 
-- 这是训练/评估 codebase，不把 2 GB 数据或 checkpoints 提交到 Git。
-- Proposal 要求 train-set normalization，所以三个 ResNet 均使用相同的训练集 band statistics；这保证下游比较一致，但不同于直接套用各预训练权重自带 normalization。
-- EuroSAT 类别大致均衡，neural loss 不做 class weighting；Random Forest 使用 `class_weight="balanced"` 以增强极低标签时的稳健性。
-- 当前 sweep 是顺序执行，适合单张 Colab T4。多 GPU/集群调度应在结果格式稳定后再加。
+- This is a training/evaluation codebase; the 2 GB dataset and checkpoints are not committed to Git.
+- Normalization: A, B, B2 and the Small CNN use the train-split per-band mean/std; C uses the normalization torchgeo ships with its weights (raw values ÷ 10,000, i.e. `Normalize(mean=0, std=10000)`), matching its pretraining input distribution. The resize to 224 in torchgeo's bundled transform is not used: all setups take 64×64 input.
+- EuroSAT classes are roughly balanced, so the neural loss uses no class weighting; the Random Forest uses `class_weight="balanced"` for robustness at very low label counts.
+- The sweep runs sequentially within each shard, which suits a single Colab T4; `--shard i/n` interleaves the run matrix across n people.
 
-## 代码结构
+## Code structure
 
 ```text
 src/
-  data.py                数据、固定 split、低标签抽样与 augmentation
-  models.py              Small CNN 与三种 ResNet-50 初始化
-  train.py               RF、神经网络训练、sweep 和结果汇总
+  data.py                Data, fixed split, low-label sampling, augmentation
+  models.py              Small CNN and the ResNet-50s for setups A / B / B2 / C
+  train.py               RF and neural training, sweep, result summaries
 notebooks/
   eurosat_experiments.ipynb
 ```
 
-## 参考接口
+## References
 
 - TorchGeo EuroSAT dataset: https://docs.torchgeo.org/en/stable/api/datasets.html#torchgeo.datasets.EuroSAT
 - TorchGeo pretrained weights: https://docs.torchgeo.org/en/stable/tutorials/pretrained_weights.html
