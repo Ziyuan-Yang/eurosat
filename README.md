@@ -152,7 +152,12 @@ src/
   models.py              Small CNN and the ResNet-50s for setups A / B / B2 / C
   train.py               RF and neural training, sweep, result summaries
 notebooks/
-  eurosat_experiments.ipynb
+  eurosat_experiments.ipynb   Interactive walkthrough: setup, single run, sweep, summary
+  colab_sweep.ipynb           The Colab cells used to run the sweep for the final results
+reports/
+  learning_curve.png          Test macro-F1 vs. labeled images (main result)
+  aggregate.csv, runs.csv     Mean/std per setup and fraction; every individual run
+  confusion_matrix_*pct.png   Best setup at 1% and 100% labels
 ```
 
 ## References
