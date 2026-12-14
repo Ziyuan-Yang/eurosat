@@ -6,15 +6,19 @@ __pycache__/
 .ruff_cache/
 .coverage
 .ipynb_checkpoints/
+demo/sample_input.npz
 
 # Local datasets and large generated artifacts
-data/
+data/*
+!data/README.md
 artifacts/*
 !artifacts/data/
 artifacts/data/*
 !artifacts/data/split_indices.npz
 !artifacts/data/normalization.json
 outputs/
+results/*
+!results/README.md
 tmp/
 
 # Keep generated reports in Git, but never commit model binaries by accident

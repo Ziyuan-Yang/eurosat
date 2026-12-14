@@ -22,7 +22,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Subset
 
 from data import ALL_BANDS, build_loaders, load_full_dataset, low_label_indices, prepare_data
-from models import build_model
+from model import build_model
 
 MODELS = (
     "random_forest", "small_cnn", "resnet50_imagenet_rgb",
